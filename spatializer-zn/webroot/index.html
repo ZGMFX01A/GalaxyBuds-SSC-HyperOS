@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>小米 17 Ultra · SSC 声学控制台</title>
+  <title>Galaxy Buds SSC · 声学控制台</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="app.js"></script>
 </head>
@@ -22,8 +22,8 @@
           </svg>
         </div>
         <div>
-          <h1>SSC 声学控制台</h1>
-          <div class="sub">Xiaomi 17 Ultra · HyperOS 4</div>
+          <h1>Galaxy Buds 控制台</h1>
+          <div class="sub">HyperOS 4 · SSC &amp; LC3</div>
         </div>
       </div>
       <div class="topbar-actions">
@@ -95,11 +95,11 @@
 
       <dl class="metrics">
         <div class="metric"><dt>采样率 / 位深</dt><dd id="format">—</dd></div>
-        <div class="metric"><dt>SSC 码率档位</dt><dd id="quality">—</dd></div>
-        <div class="metric"><dt>已编码帧 / 入队包</dt><dd id="frames">—</dd></div>
-        <div class="metric"><dt>A2DP MTU / 链路</dt><dd id="link">—</dd></div>
+        <div class="metric"><dt id="qualityLabel">SSC 码率档位</dt><dd id="quality">—</dd></div>
+        <div class="metric"><dt id="framesLabel">已编码帧 / 入队包</dt><dd id="frames">—</dd></div>
+        <div class="metric"><dt id="linkLabel">A2DP MTU / 链路</dt><dd id="link">—</dd></div>
         <div class="metric"><dt>A2DP 硬件 Offload</dt><dd id="offload">—</dd></div>
-        <div class="metric"><dt>UHQ 设备偏好</dt><dd id="preference">—</dd></div>
+        <div class="metric"><dt id="preferenceLabel">UHQ 设备偏好</dt><dd id="preference">—</dd></div>
       </dl>
 
       <details class="fold">
@@ -183,8 +183,8 @@
       </div>
 
       <div class="ctrl-group">
-        <div class="ctrl-label">蓝牙编解码器</div>
-        <div class="seg three" id="codec"></div>
+        <div class="ctrl-label">蓝牙编解码器（支持一键切 LC3 / SSC）</div>
+        <div class="seg four" id="codec"></div>
       </div>
 
       <div class="ctrl-group">
@@ -205,12 +205,13 @@
       <div class="ctrl-group">
         <div class="ctrl-label">系统服务运维</div>
         <div class="ops-grid">
+          <button id="forceLc3" class="op-btn accent">强制切到 LC3</button>
           <button id="query" class="op-btn">强制刷新状态</button>
           <button id="bluetooth" class="op-btn warn">一键重启蓝牙</button>
           <button id="hal" class="op-btn warn">重启音频 HAL</button>
-          <button id="pause" class="op-btn">暂停 Spatializer 模块</button>
+          <button id="pause" class="op-btn span-two">暂停 Spatializer 模块</button>
         </div>
-        <p class="hint">重启蓝牙或音频 HAL 会短暂中断播放；暂停/恢复 Spatializer 需重启音频 HAL 后生效。</p>
+        <p class="hint">切换 LC3 / SSC 涉及经典蓝牙与低功耗音频链路切换，播放会短暂中断 2～4 秒；重启蓝牙或音频 HAL 也会短暂中断。</p>
       </div>
     </section>
   </div>

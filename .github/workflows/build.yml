@@ -53,6 +53,17 @@ jobs:
             echo "未配置签名 Secrets，将构建未签名 APK"
           fi
 
+      # 推送 v* tag 时版本号跟着 tag 走（去掉前缀 v）；否则沿用 app/build.gradle 默认版本
+      - name: Resolve version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver=$(grep -oP 'appVersionName.*:\s*"\K[^"]+' app/build.gradle)
+          fi
+          echo "RELEASE_VERSION=${ver}" >> "$GITHUB_ENV"
+          echo "Resolved version: ${ver}"
+
       - name: Build APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -60,26 +71,27 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-configuration-cache
+          ./gradlew :app:assembleRelease -PappVersionName="${RELEASE_VERSION}" --no-configuration-cache
 
       - name: Build spatializer module
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}"
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          export MODULE_VERSION="${RELEASE_VERSION}"
           bash spatializer-zn/build.sh
 
-      # 以 versionName 命名产物，与 README 中的文件名一致
+      # 以当前仓库名与版本号统一命名产物
       - name: Collect outputs
         run: |
-          version=$(grep -oP 'versionName\s+"\K[^"]+' app/build.gradle)
           mkdir -p out
           apk=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          cp "$apk" "out/CodecInjector-${version}.apk"
-          cp spatializer-zn/build/codecinjector-spatializer-webui.zip out/
+          cp "$apk" "out/GalaxyBuds-SSC-HyperOS-${RELEASE_VERSION}.apk"
+          cp "spatializer-zn/build/GalaxyBuds-SSC-HyperOS-spatializer-${RELEASE_VERSION}.zip" out/
           ls -l out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: CodecInjector-${{ github.sha }}
+          name: GalaxyBuds-SSC-HyperOS-${{ env.RELEASE_VERSION }}-${{ github.sha }}
           path: out/*
 
       - name: Release

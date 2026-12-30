@@ -1,6 +1,6 @@
 id=codecinjector-spatializer
-name=CodecInjector SSC & Spatializer (Mi17U)
-version=1.0.7-mi17u-webui
-versionCode=133
-author=wxxsfxyzm + Mi17U BTI Fix & WebUI
-description=小米 17 Ultra (HyperOS 4 / Android 17) SSC 空间音频 BTI/PAC 修复与 SukiSU Ultra 实时 WebUI 控制台。
+name=Galaxy Buds SSC for HyperOS (Spatializer & WebUI)
+version=1.0.1
+versionCode=134
+author=wxxsfxyzm + ZGMFX01A
+description=小米 17 Ultra (HyperOS 4 / Android 17) Galaxy Buds SSC 空间音频 BTI/PAC 修复、一键 SSC/LC3 切换与 SukiSU Ultra WebUI 控制台。

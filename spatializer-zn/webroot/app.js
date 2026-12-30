@@ -2,10 +2,17 @@
 
 // 轮询周期与提示停留时间（毫秒）。
 const REFRESH_MS = 2500;
-const TOAST_MS = 3000;
+const TOAST_MS = 3200;
+const LE_PROBE_TTL_MS = 6000;
 
-// 编解码器索引映射与 SSC 档位配置。
+// 编解码器索引映射与 SSC 档位配置（LC3 走 LE Audio 独立模式切换）。
 const CODECS = new Map([[18, 'SSC'], [1, 'AAC'], [0, 'SBC']]);
+const CODEC_OPTIONS = [
+  { label: 'SSC', value: 'SSC', index: 18, detail: 'A2DP 高清' },
+  { label: 'LC3', value: 'LC3', index: -1, detail: 'LE Audio' },
+  { label: 'AAC', value: 'AAC', index: 1, detail: 'A2DP 兼容' },
+  { label: 'SBC', value: 'SBC', index: 0, detail: 'A2DP 基础' }
+];
 const RATES = [96000, 48000];
 const QUALITIES = ['自适应', '高音质', '均衡', '连接优先'];
 const LEVELS = ['自动码率', '584 / 192k', '291 / 128k', '152 / 88k'];
@@ -13,6 +20,8 @@ const LEVELS = ['自动码率', '584 / 192k', '291 / 128k', '152 / 88k'];
 // 设备侧固定路径与系统命令（paused 放在 audiohalservice.qti 可读的 vendor_audio 目录）。
 const SNAPSHOT = '/data/user_de/0/com.android.bluetooth/files/ssc_status.json';
 const PAUSED = '/data/vendor/audio/codecinjector_spatializer.paused';
+const BT_MODE_DEX = '/data/adb/modules/codecinjector-spatializer/bin/bt_mode.dex';
+const BT_MODE_CLASS = 'io.github.wxxsfxyzm.codecinjector.btmode.BtModeCli';
 const PAUSE_CMD = 'touch ' + PAUSED + ' && chmod 644 ' + PAUSED + ' && chcon u:object_r:vendor_audio_data_file:s0 ' + PAUSED;
 const RESUME_CMD = 'rm -f ' + PAUSED;
 const RESTART_HAL = 'pid=$(pidof audiohalservice.qti); [ -n "$pid" ] && kill "$pid"';
@@ -39,7 +48,26 @@ const LOG_BOTTOM_PX = 10;
 const MARK = '___SSC_SECTION___';
 const $ = id => document.getElementById(id);
 const available = typeof window.ksu?.exec === 'function';
-const state = { tab: '全部', paused: null, busy: false, reading: null, toast: null, lastControlReqId: '', lastControlResult: '', connected: false, needLogs: false };
+const state = {
+  tab: '全部',
+  paused: null,
+  busy: false,
+  reading: null,
+  toast: null,
+  lastControlReqId: '',
+  lastControlResult: '',
+  connected: false,
+  leActive: false,
+  leStatus: null,
+  leStatusTs: 0,
+  needLogs: false
+};
+
+// 构造在 system (uid 1000) 身份下调用 bt_mode.dex 的命令，兼容 A2DP / LE Audio 策略权限校验。
+function btModeCmd(action) {
+  return '[ -f ' + BT_MODE_DEX + ' ] || { echo \'{"ok":false,"error":"缺少 bt_mode.dex，请重新刷入最新版模块"}\'; exit 1; }; '
+    + 'su 1000 -c "CLASSPATH=' + BT_MODE_DEX + ' app_process64 /system/bin ' + BT_MODE_CLASS + ' ' + action + '"';
+}
 
 // 兼容 SukiSU Ultra / KernelSU 回调式与 Promise 式两种 ksu.exec 桥接。
 function exec(command) {
@@ -86,7 +114,7 @@ function collect(tab) {
     '[ -e ' + PAUSED + ' ] && echo paused || echo ready',
     'pid=$(pidof audiohalservice.qti 2>/dev/null); if [ -n "$pid" ] && grep -qF libcodecinjector_spatializer.so "/proc/$pid/maps" 2>/dev/null; then echo loaded; else echo unloaded; fi',
     "dumpsys audio 2>/dev/null | grep -E 'Spatializer status:|isSpatializerEnabled:|can spatialize media 5\\.1:|mActualHeadTrackingMode:' || true",
-    "dumpsys bluetooth_manager 2>/dev/null | grep -E 'mCodecConfig:|Current Codec:|mA2dpOffloadEnabled:|State:' | head -n 40 || true",
+    "dumpsys bluetooth_manager 2>/dev/null | grep -E 'mCodecConfig:|Current Codec:|mA2dpOffloadEnabled:|State:|currentlyActiveGroupId:|mActiveAudioOutDevice:|activeState:' | head -n 50 || true",
     'logcat -d -s ' + TAGS + ' 2>/dev/null | tail -n ' + LOG_LINES + ' || true',
     (tab === CRASH && !$('tab-logs').hidden) ? "logcat -d 2>/dev/null | grep -iE 'Fatal signal|libspatializer_aosp_aidl_sve|audiohalservice' | tail -n " + LOG_LINES + ' || true' : ':'
   ];
@@ -112,10 +140,65 @@ function display(values) {
   }
 }
 
-// 以 dumpsys bluetooth_manager 作为蓝牙在线与连接真值，防止蓝牙已关闭或进程重启前残留的旧 JSON 误判连接。
-function resolveCodecState(data, bluetooth) {
+function parseJsonLine(text) {
+  const lines = String(text || '').trim().split('\n').reverse();
+  for (const line of lines) {
+    const t = line.trim();
+    if (t.startsWith('{') && t.endsWith('}')) {
+      try { return JSON.parse(t); } catch { /* 忽略非 JSON 调试行 */ }
+    }
+  }
+  return null;
+}
+
+// 仅在 LE Audio 处于激活态且缓存过期时轻量查询一次真实 LC3 协商参数。
+async function probeLeAudioIfNeeded(force) {
+  const now = Date.now();
+  if (!force && state.leStatus && (now - state.leStatusTs) < LE_PROBE_TTL_MS) {
+    return state.leStatus;
+  }
+  try {
+    const out = await shell(btModeCmd('status'));
+    const parsed = parseJsonLine(out);
+    if (parsed && parsed.ok) {
+      state.leStatus = parsed;
+      state.leStatusTs = Date.now();
+      return parsed;
+    }
+  } catch {
+    // 模块未刷入 bt_mode.dex 或查询失败时，退回 dumpsys 基础展示。
+  }
+  return state.leStatus;
+}
+
+// 以 dumpsys bluetooth_manager 作为蓝牙在线与连接真值，同时识别经典 A2DP 与 LE Audio (LC3)。
+function resolveCodecState(data, bluetooth, leInfo) {
   const btState = field(bluetooth, 'State').toUpperCase();
   const btOff = btState === 'OFF' || btState === 'TURNING_OFF';
+
+  const leOutDev = field(bluetooth, 'mActiveAudioOutDevice');
+  const leGroup = Number(field(bluetooth, 'currentlyActiveGroupId') || -1);
+  const leActive = !btOff && ((Boolean(leOutDev) && leOutDev !== 'null') || leGroup >= 0);
+
+  if (leActive) {
+    const rate = Number(leInfo?.lc3_sample_rate || 0);
+    const bits = Number(leInfo?.lc3_bits || 0);
+    const codec = (leInfo?.lc3_codec || 'LC3').toUpperCase();
+    return {
+      connected: true,
+      leActive: true,
+      streaming: Boolean(leInfo?.le_audio_connected),
+      codec,
+      rate,
+      bits,
+      snapshotFresh: false,
+      validData: {},
+      leOutDev,
+      leGroup,
+      leInfo
+    };
+  }
+
   const btCurrent = field(bluetooth, 'Current Codec');
   const btConfig = field(bluetooth, 'mCodecConfig');
   const btCodec = (btCurrent || btConfig).match(/\b(SSC|AAC|SBC|LDAC|APTX|LHDC)\b/i)?.[1]?.toUpperCase() || '';
@@ -131,23 +214,29 @@ function resolveCodecState(data, bluetooth) {
   const rate = connected ? (btRate || validData.sample_rate || 0) : 0;
   const bits = connected ? (btBits || validData.bits_per_sample || (codec === 'SSC' ? 24 : 0)) : 0;
   const streaming = connected && snapshotFresh && validData.streaming === 1 && Number(validData.bitrate_bps) > 0;
-  return { connected, streaming, codec, rate, bits, snapshotFresh, validData };
+  return { connected, leActive: false, streaming, codec, rate, bits, snapshotFresh, validData, leInfo: null };
 }
 
-function protocolTitle(codec, rate) {
+function protocolTitle(codec, rate, leActive) {
+  if (leActive) {
+    return rate ? codec + ' · ' + (rate / 1000) + 'kHz' : codec + ' · LE Audio';
+  }
   if (codec !== 'SSC') return codec;
   if (rate === 96000) return 'SSC UHQ · 96kHz';
   if (rate === 48000) return 'SSC · 48kHz';
   return 'SSC';
 }
 
-function renderBluetooth(data, bluetooth) {
-  const info = resolveCodecState(data, bluetooth);
+function renderBluetooth(data, bluetooth, leInfo) {
+  const info = resolveCodecState(data, bluetooth, leInfo);
   state.connected = info.connected;
+  state.leActive = info.leActive;
+
   const hero = $('heroCard');
   let tier = 'idle';
   if (info.connected) {
-    if (info.codec === 'SSC' && info.rate === 96000) tier = 'uhq';
+    if (info.leActive) tier = 'lc3';
+    else if (info.codec === 'SSC' && info.rate === 96000) tier = 'uhq';
     else if (info.codec === 'SSC') tier = 'ssc';
     else tier = 'fallback';
   }
@@ -155,7 +244,56 @@ function renderBluetooth(data, bluetooth) {
   hero.classList.toggle('streaming', info.streaming);
 
   $('connection').classList.toggle('live', info.connected);
-  $('connection').textContent = info.connected ? '已连接' : '未连接';
+  $('connection').textContent = !info.connected ? '未连接' : info.leActive ? 'LE 已连接' : '已连接';
+
+  if (info.leActive) {
+    const le = info.leInfo || {};
+    const count = Number(le.le_audio_connected_count || 0);
+    const totalBps = Number(le.lc3_bitrate_bps || 0);
+    const perEarBps = Number(le.lc3_per_ear_bitrate_bps || 0);
+    const totalKbps = totalBps > 0 ? Math.round(totalBps / 1000) : 0;
+    const perEarKbps = perEarBps > 0 ? Math.round(perEarBps / 1000) : 0;
+    const maxKbps = 320;
+    const midKbps = 160;
+    const pct = totalKbps > 0 ? Math.min(100, Math.max(8, Math.round((totalKbps / maxKbps) * 100))) : 0;
+    $('bitrateBar').style.width = pct + '%';
+    $('meterMid').textContent = midKbps + ' kbps';
+    $('meterMid').style.left = '50%';
+    $('meterMax').textContent = maxKbps + ' kbps';
+    $('streamState').textContent = count >= 2 ? 'LE Audio · 双耳在线' : count === 1 ? 'LE Audio · 单耳在线' : 'LE Audio 已激活';
+
+    const fdMs = le.lc3_frame_duration_us ? (le.lc3_frame_duration_us / 1000) + ' ms' : '—';
+    const octets = le.lc3_octets_per_frame ? le.lc3_octets_per_frame + ' B/帧' : '';
+    const earDetail = perEarKbps > 0 && count >= 2
+      ? totalKbps + ' kbps (' + perEarKbps + 'k × ' + count + ')'
+      : totalKbps > 0 ? totalKbps + ' kbps' : 'LE Audio 就绪';
+
+    display({
+      badge: protocolTitle(info.codec, info.rate, true),
+      device: le.target_name || 'LE Audio 蓝牙耳机',
+      address: le.target_mac || info.leOutDev || 'LE Audio Active',
+      timestamp: new Date().toLocaleTimeString(),
+      bitrate: earDetail,
+      format: info.rate ? (info.rate / 1000) + ' kHz / ' + (info.bits || '—') + ' bit' : '待播放协商',
+      qualityLabel: 'LC3 帧长 / 帧大小',
+      quality: octets ? fdMs + ' · ' + octets : fdMs,
+      framesLabel: 'LE Audio 在线耳机',
+      frames: count > 0 ? count + ' 只（独立 CIS）' : '已激活',
+      linkLabel: 'CSIP 音频组',
+      link: 'Group ' + (le.group_id >= 0 ? le.group_id : info.leGroup),
+      offload: flagText(field(bluetooth, 'mA2dpOffloadEnabled')),
+      preferenceLabel: '当前音频模式',
+      preference: 'LE Audio (LC3)',
+      negotiation: bluetooth.trim() || '暂无协商信息'
+    });
+
+    select('codec', 'LC3');
+    select('rate', null);
+    select('mode', null);
+    select('spatial', null);
+    return;
+  }
+
   $('streamState').textContent = !info.connected ? '未连接'
     : info.streaming ? '实时编码中' : '已连接 · 待机';
 
@@ -175,16 +313,20 @@ function renderBluetooth(data, bluetooth) {
     : '—';
 
   display({
-    badge: protocolTitle(info.codec, info.rate),
+    badge: protocolTitle(info.codec, info.rate, false),
     device: info.connected ? (d.device_name || '已连接蓝牙音频设备') : '未连接蓝牙耳机',
     address: info.connected ? (d.device_address || '蓝牙 A2DP 活动') : '请打开蓝牙并连接 Galaxy Buds4 Pro',
     timestamp: data.ts_ms ? new Date(data.ts_ms).toLocaleTimeString() : '',
     bitrate: !info.connected ? '—' : kbps > 0 ? kbps + ' kbps' : '待机 / 未播放',
     format: info.rate ? (info.rate / 1000) + ' kHz / ' + (info.bits || '—') + ' bit' : '—',
+    qualityLabel: 'SSC 码率档位',
     quality: info.codec === 'SSC' ? (QUALITIES[d.quality_mode] || '—') : '—',
+    framesLabel: '已编码帧 / 入队包',
     frames: d.encoded_frames == null ? '—' : d.encoded_frames + ' / ' + (d.enqueued_packets ?? 0),
+    linkLabel: 'A2DP MTU / 链路',
     link: linkText,
     offload: flagText(field(bluetooth, 'mA2dpOffloadEnabled')),
+    preferenceLabel: 'UHQ 设备偏好',
     preference: d.uhq_preferred == null ? '—' : d.uhq_preferred ? 'UHQ 96kHz' : '标准 48kHz',
     negotiation: bluetooth.trim() || '暂无协商信息'
   });
@@ -241,7 +383,7 @@ function renderSpatial(data, sections) {
   badge.className = 'status-tag ' + (state.paused ? 'warn' : injected ? 'ok' : 'warn');
   badge.textContent = state.paused ? '已暂停' : injected ? 'HAL 已注入' : '未加载';
 
-  const t = parseTracking(logs, state.connected);
+  const t = parseTracking(logs, state.connected && !state.leActive);
   updateCompass(t.yaw, t.pitch);
 
   const sysSpatialOn = field(audio, 'isSpatializerEnabled') === 'true'
@@ -259,7 +401,7 @@ function renderSpatial(data, sections) {
     enabled: flagText(field(audio, 'isSpatializerEnabled')),
     dolby: dolbyText,
     tracking: field(audio, 'mActualHeadTrackingMode') || '—',
-    pose: !state.connected ? '头追未激活' : t.yaw == null ? '等待头追数据' : t.yaw.toFixed(1) + '° / ' + t.pitch.toFixed(1) + '°',
+    pose: !state.connected || state.leActive ? '头追未激活' : t.yaw == null ? '等待头追数据' : t.yaw.toFixed(1) + '° / ' + t.pitch.toFixed(1) + '°',
     count: t.count
   });
 }
@@ -299,7 +441,17 @@ async function sample(tab) {
   } else {
     msg = '未检测到新版 SSC 快照文件，当前仅展示系统蓝牙协商信息（请确认已安装定制版 APK 并启用 LSPosed）。';
   }
-  renderBluetooth(data, bluetooth);
+
+  const leOutDev = field(bluetooth, 'mActiveAudioOutDevice');
+  const leGroup = Number(field(bluetooth, 'currentlyActiveGroupId') || -1);
+  const isLe = (Boolean(leOutDev) && leOutDev !== 'null') || leGroup >= 0;
+  const leInfo = isLe ? await probeLeAudioIfNeeded(false) : null;
+  if (!isLe) {
+    state.leStatus = null;
+    state.leStatusTs = 0;
+  }
+
+  renderBluetooth(data, bluetooth, leInfo);
   renderSpatial(data, { paused, loaded, audio, logs });
   if (tab === state.tab) renderLogs(tab === CRASH ? crashes : logs, tab);
   $('notice').hidden = !msg;
@@ -339,6 +491,64 @@ function toast(message) {
   el.textContent = message;
   el.hidden = false;
   state.toast = setTimeout(() => { el.hidden = true; }, TOAST_MS);
+}
+
+// 强制切换至 LE Audio (LC3)：通过 bt_mode.dex 禁用 Classic 音频并原子拉起 CSIP 双耳组。
+async function switchToLc3() {
+  if (state.busy) return;
+  state.busy = true;
+  lock(true);
+  toast('正在强制切到 LC3（LE Audio），请稍候 2～4 秒…');
+  try {
+    await state.reading;
+    const { stdout, stderr } = await exec(btModeCmd('to-lc3'));
+    const res = parseJsonLine(stdout);
+    if (!res) throw new Error((stderr || stdout || '未返回切换结果').trim());
+    if (!res.ok) throw new Error(res.error || 'LC3 切换失败');
+    state.leStatus = res;
+    state.leStatusTs = Date.now();
+    const rateTxt = res.lc3_sample_rate ? (res.lc3_sample_rate / 1000) + 'kHz' : 'LE Audio';
+    const kbps = res.lc3_bitrate_bps ? ' / ' + Math.round(res.lc3_bitrate_bps / 1000) + ' kbps' : '';
+    toast('已切到 LC3 · ' + rateTxt + kbps);
+  } catch (err) {
+    toast('切到 LC3 失败：' + err.message);
+  } finally {
+    state.busy = false;
+    lock(false);
+    setTimeout(refresh, 400);
+  }
+}
+
+// 从 LC3 切回经典 A2DP，并在需要时继续发送目标 A2DP 编码器广播（SSC / AAC / SBC）。
+async function switchToA2dpCodec(btn, label, index) {
+  if (!state.leActive) {
+    return run(btn, BROADCAST + 'SELECT_CODEC --ei index ' + index, '切换 ' + label, true);
+  }
+  if (state.busy) return;
+  state.busy = true;
+  lock(true);
+  toast('正在从 LC3 切回经典 A2DP (' + label + ')…');
+  let switched = false;
+  try {
+    await state.reading;
+    const { stdout, stderr } = await exec(btModeCmd('to-a2dp'));
+    const res = parseJsonLine(stdout);
+    if (!res) throw new Error((stderr || stdout || '未返回切换结果').trim());
+    if (!res.ok) throw new Error(res.error || '切回 A2DP 失败');
+    state.leStatus = null;
+    state.leStatusTs = 0;
+    switched = true;
+  } catch (err) {
+    toast('切回 A2DP 失败：' + err.message);
+  } finally {
+    state.busy = false;
+    lock(false);
+  }
+  if (switched) {
+    await new Promise(r => setTimeout(r, 700));
+    return run(btn, BROADCAST + 'SELECT_CODEC --ei index ' + index, '切换 ' + label, true);
+  }
+  setTimeout(refresh, 400);
 }
 
 async function run(button, command, labelOverride, isBroadcast = false) {
@@ -402,8 +612,10 @@ function option(group, item, handler) {
 }
 
 function setupControls() {
-  CODECS.forEach((label, index) => option('codec', { label, value: label },
-    btn => run(btn, BROADCAST + 'SELECT_CODEC --ei index ' + index, '切换 ' + label, true)));
+  CODEC_OPTIONS.forEach(item => option('codec', item, btn => {
+    if (item.value === 'LC3') return switchToLc3();
+    return switchToA2dpCodec(btn, item.label, item.index);
+  }));
   RATES.forEach(rate => option('rate', {
     value: rate,
     label: rate === 96000 ? 'SSC UHQ' : 'SSC 标准',
@@ -414,6 +626,7 @@ function setupControls() {
   [1, 0].forEach(val => option('spatial', { value: val, label: val ? '开启 360 音频' : '关闭 360 音频' },
     btn => run(btn, BROADCAST + (val ? 'SPATIAL_ON' : 'SPATIAL_OFF'), null, true)));
 
+  $('forceLc3').onclick = () => switchToLc3();
   $('query').onclick = () => run($('query'), BROADCAST + 'QUERY_STATUS', '强制刷新状态', true);
   $('bluetooth').onclick = () => run($('bluetooth'), RESTART_BT);
   $('hal').onclick = () => run($('hal'), RESTART_HAL);
