@@ -1,4 +1,4 @@
-# CodecInjector SSC (Mi17U)
+# Galaxy Buds SSC for HyperOS
 
 让小米手机通过 Samsung Seamless Codec（SSC / SSC UHQ）连接 Galaxy Buds，并开启系统空间音频 + 耳机头部追踪的 LSPosed / Zygisk Next 模块。
 
