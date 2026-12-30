@@ -2,6 +2,15 @@ package io.github.wxxsfxyzm.codecinjector.ssc;
 
 import android.app.BroadcastOptions;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothA2dp;
+import android.os.Handler;
+import android.os.HandlerThread;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
+import org.json.JSONException;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothCodecType;
@@ -44,8 +53,7 @@ public final class SscFeature implements CodecFeature {
     static final CodecInfo CODEC = new CodecInfo(18, 0x00000001030075ffL, "SSC");
     private static final String TAG = "CodecInjector";
     private static volatile int qualityMode;
-    // The Buds manager's last 360 audio switch, reapplied when an SSC stream is configured: the
-    // spatial stage is shared with other codecs (AirPods choose their own).
+    // Buds 或 WebUI 最近一次请求；重协商后重新应用。
     private static volatile Boolean budsSpatial;
 
     @Override public CodecInfo codec() {
@@ -122,6 +130,25 @@ public final class SscFeature implements CodecFeature {
 
     @Override public void onBluetooth(BluetoothHost host) {
         xposed = host.xposed;
+        SharedPreferences prefs = io.github.wxxsfxyzm.codecinjector.core.Prefs.open(
+                host.context.createDeviceProtectedStorageContext(), "codecinjector_ssc", "ssc_port");
+        StatusWriter writer = new StatusWriter(host, prefs);
+        writer.listen();
+        PortRuntime.setSpatialListener(enabled -> {
+            budsSpatial = enabled;
+            writer.refresh();
+        });
+        PortRuntime.setControlListener((action, reqId, result) -> {
+            writer.noteControl(action, reqId, result);
+            writer.refresh();
+        });
+        registerSpatial(host, writer);
+        registerUhq(host, prefs, writer);
+        registerQuality(host, writer);
+    }
+
+    // Buds 开关和重新协商沿用同一个请求状态。
+    private static void registerSpatial(BluetoothHost host, StatusWriter writer) {
         // 360 audio switch from the Buds manager's settings page; accepted only from it.
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
@@ -131,6 +158,7 @@ public final class SscFeature implements CodecFeature {
                 }
                 budsSpatial = intent.getBooleanExtra(BudsSettingsBridge.EXTRA_ENABLED, true);
                 NativeBridge.setSpatial(budsSpatial);
+                writer.refresh();
                 // HyperOS' sound effect only follows the switch while the Buds are the SSC device.
                 try {
                     BluetoothDevice active = host.activeDevice();
@@ -153,8 +181,6 @@ public final class SscFeature implements CodecFeature {
                 });
             }
         });
-        registerUhq(host);
-        registerQuality(host);
     }
 
     /** Bitrate mode chosen in developer options; adaptive again on every new connection. */
@@ -168,7 +194,7 @@ public final class SscFeature implements CodecFeature {
                 .putExtra(SettingsQualityBridge.EXTRA_MODE, qualityMode), null, options.toBundle());
     }
 
-    private static void registerQuality(BluetoothHost host) {
+    private static void registerQuality(BluetoothHost host, StatusWriter writer) {
         SscNative.nativeSetQualityMode(0);
         IntentFilter filter = new IntentFilter();
         filter.addAction(SettingsQualityBridge.ACTION_SET);
@@ -182,6 +208,7 @@ public final class SscFeature implements CodecFeature {
                 int mode = SettingsQualityBridge.ACTION_SET.equals(intent.getAction())
                         ? intent.getIntExtra(SettingsQualityBridge.EXTRA_MODE, 0) : qualityMode;
                 setQualityMode(ctx, mode);
+                writer.refresh();
             }
         }, filter, null, host.handler, Context.RECEIVER_EXPORTED);
     }
@@ -228,14 +255,13 @@ public final class SscFeature implements CodecFeature {
      * configuration of each connection is then checked once and renegotiated if it does not match
      * (e.g. two devices connecting at the same time). Later codec changes are the user's.
      */
-    private static void registerUhq(BluetoothHost host) {
-        SharedPreferences prefs = io.github.wxxsfxyzm.codecinjector.core.Prefs.open(
-                host.context.createDeviceProtectedStorageContext(), "codecinjector_ssc", "ssc_port");
+    private static void registerUhq(BluetoothHost host, SharedPreferences prefs, StatusWriter writer) {
         // Addresses with an A2DP connection in progress or up, and those whose first SSC codec
         // configuration was already checked; both cleared on disconnect.
         Set<String> pendingCheck = ConcurrentHashMap.newKeySet();
         Set<String> checked = ConcurrentHashMap.newKeySet();
         SscNative.nativeSetUhq(false);
+        registerControls(host, prefs, writer);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (!isBudsManager(getSentFromPackage())) {
@@ -250,6 +276,7 @@ public final class SscFeature implements CodecFeature {
                 log("stage=buds_uhq enabled=" + on + " changed=" + changed);
                 if (!changed) return;
                 SscNative.nativeSetUhq(on);
+                writer.refresh();
                 try {
                     selectSscRate(host, BluetoothAdapter.getDefaultAdapter().getRemoteDevice(address), on);
                 } catch (Exception error) {
@@ -265,7 +292,10 @@ public final class SscFeature implements CodecFeature {
                 // New connection: before AVDTP configuration.
                 if (pendingCheck.add(address)) {
                     SscNative.nativeSetUhq(prefs.getBoolean(BudsSettingsBridge.uhqKey(address), false));
-                    host.handler.post(() -> setQualityMode(host.context, 0));
+                    host.handler.post(() -> {
+                        setQualityMode(host.context, 0);
+                        writer.refresh();
+                    });
                 }
             } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                 pendingCheck.remove(address);
@@ -285,6 +315,7 @@ public final class SscFeature implements CodecFeature {
             log("stage=uhq_check uhq=" + uhq + " current=" + status.getCodecConfig().getSampleRate());
             host.handler.post(() -> {
                 SscNative.nativeSetUhq(uhq);
+                writer.refresh();
                 try {
                     selectSscRate(host, device, uhq);
                 } catch (Exception error) {
@@ -293,5 +324,221 @@ public final class SscFeature implements CodecFeature {
             });
         });
         log("stage=uhq_connection installed=1");
+    }
+
+    // 仅接收显式发往蓝牙进程且发送者持有 DUMP 权限的 WebUI 命令。
+    private static final String PREFIX = "io.github.wxxsfxyzm.codecinjector.action.";
+
+    private static void registerControls(BluetoothHost host, SharedPreferences prefs, StatusWriter writer) {
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(PREFIX + "SET_UHQ");
+        filter.addAction(PREFIX + "SET_QUALITY");
+        filter.addAction(PREFIX + "QUERY_STATUS");
+        host.context.registerReceiver(new BroadcastReceiver() {
+            @Override public void onReceive(Context ctx, Intent intent) {
+                if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
+                String action = intent.getAction();
+                String reqId = intent.getStringExtra("req_id");
+                String resultMsg = "ok";
+                try {
+                    if ((PREFIX + "SET_UHQ").equals(action)) {
+                        resultMsg = applyUhq(host, prefs, intent);
+                    } else if ((PREFIX + "SET_QUALITY").equals(action)) {
+                        int mode = intent.getIntExtra("mode", -1);
+                        if (mode < 0 || mode > 3) throw new IllegalArgumentException("mode");
+                        setQualityMode(ctx, mode);
+                        resultMsg = "quality_mode=" + mode;
+                    } else if ((PREFIX + "QUERY_STATUS").equals(action)) {
+                        resultMsg = "queried";
+                    }
+                } catch (Throwable error) {
+                    // 设备可能已断开，记录失败原因供 WebUI 明确提示，并重新读取实际协商结果。
+                    resultMsg = "error:" + (error.getMessage() != null
+                            ? error.getMessage() : error.getClass().getSimpleName());
+                    Log.e(TAG, "stage=ssc_control action=" + action, error);
+                }
+                writer.noteControl(action, reqId, resultMsg);
+                if ((PREFIX + "QUERY_STATUS").equals(action)) writer.query();
+                else writer.refresh();
+            }
+        }, filter, android.Manifest.permission.DUMP, host.handler, Context.RECEIVER_EXPORTED);
+    }
+
+    // 先持久化设备偏好，再请求当前 SSC 流重协商，不能把偏好当作实际采样率。
+    private static String applyUhq(BluetoothHost host, SharedPreferences prefs, Intent intent)
+            throws ReflectiveOperationException {
+        String address = intent.getStringExtra("address");
+        BluetoothDevice device = address == null ? host.activeDevice()
+                : BluetoothAdapter.getDefaultAdapter().getRemoteDevice(address);
+        if (device == null) throw new IllegalStateException("no_active_device");
+        if (!intent.hasExtra("enabled")) throw new IllegalArgumentException("enabled");
+        boolean on = intent.getBooleanExtra("enabled", false);
+        prefs.edit().putBoolean(BudsSettingsBridge.uhqKey(device.getAddress()), on).apply();
+        SscNative.nativeSetUhq(on);
+        BluetoothCodecStatus status = host.codecStatus(device);
+        BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
+        if (!CODEC.matches(current)) {
+            return "saved_pref_not_ssc";
+        }
+        selectSscRate(host, device, on);
+        return on ? "uhq_96k_requested" : "std_48k_requested";
+    }
+
+    /** 串行写盘，不在蓝牙回调或编码线程做文件 I/O。 */
+    private static final class StatusWriter {
+        // 仅活动编码器周期刷新；路由切换后再采样一次，等待栈完成异步初始化。
+        private static final long PERIOD_MS = 2000;
+        private static final long STREAM_IDLE_MS = 3500;
+        private final BluetoothHost host;
+        private final SharedPreferences prefs;
+        private final Handler worker;
+        private final Runnable tick = () -> write(false);
+        private long lastFrames = -1;
+        private long lastFrameAdvanceMs = 0;
+        private volatile String lastControlAction = "";
+        private volatile String lastControlReqId = "";
+        private volatile String lastControlResult = "";
+        private volatile long lastControlTs = 0;
+
+        StatusWriter(BluetoothHost host, SharedPreferences prefs) {
+            this.host = host;
+            this.prefs = prefs;
+            HandlerThread thread = new HandlerThread("SscStatus");
+            thread.start();
+            worker = new Handler(thread.getLooper());
+        }
+
+        void noteControl(String action, String reqId, String result) {
+            lastControlAction = action == null ? "" : action;
+            lastControlReqId = reqId == null ? "" : reqId;
+            lastControlResult = result == null ? "" : result;
+            lastControlTs = System.currentTimeMillis();
+        }
+
+        // 连接事件在服务处理前触发，活跃设备及播放事件补齐后续路由变化。
+        void listen() {
+            host.addConnectionListener((device, state) -> routeChanged());
+            host.addCodecListener((device, status) -> routeChanged());
+            IntentFilter routes = new IntentFilter(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED);
+            routes.addAction("android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED");
+            host.context.registerReceiver(new BroadcastReceiver() {
+                @Override public void onReceive(Context ctx, Intent intent) {
+                    routeChanged();
+                }
+            }, routes, null, host.handler, Context.RECEIVER_EXPORTED);
+            refresh();
+        }
+
+        private void routeChanged() {
+            refresh();
+            worker.postDelayed(this::refresh, PERIOD_MS);
+        }
+
+        void refresh() { worker.post(tick); }
+        void query() { worker.post(() -> write(true)); }
+
+        // 只有完整写入后才替换旧文件，root 可读，无需公开设备地址给其他应用。
+        private void write(boolean query) {
+            worker.removeCallbacks(tick);
+            try {
+                long[] stats = SscNative.nativeGetStats();
+                if (stats[0] != 0) worker.postDelayed(tick, PERIOD_MS);
+                String json = snapshot(stats).toString();
+                if (query) Log.w("CodecInjectorStatus", json);
+                File dir = host.context.createDeviceProtectedStorageContext().getFilesDir();
+                File tmp = new File(dir, "ssc_status.json.tmp");
+                try (FileOutputStream output = new FileOutputStream(tmp)) {
+                    output.write(json.getBytes(StandardCharsets.UTF_8));
+                }
+                if (!tmp.canRead() || !tmp.renameTo(new File(dir, "ssc_status.json"))) {
+                    throw new IOException("Cannot publish " + tmp);
+                }
+            } catch (Throwable error) {
+                // 状态导出失败只记日志，不能中断蓝牙服务。
+                Log.w(TAG, "stage=ssc_status", error);
+            }
+        }
+
+        // 空闲时使用 A2DP 当前协商配置，保留上次会话计数，避免显示历史码率。
+        private JSONObject snapshot(long[] s) throws JSONException {
+            BluetoothDevice device = null;
+            BluetoothCodecConfig config = null;
+            String name = "";
+            try {
+                device = host.activeDevice();
+                BluetoothCodecStatus status = device == null ? null : host.codecStatus(device);
+                config = status == null ? null : status.getCodecConfig();
+                if (device != null && device.getName() != null) name = device.getName();
+            } catch (Throwable error) {
+                // 服务初始化或关闭期间 A2DP 暂不可用，仍导出原生统计。
+                Log.w(TAG, "stage=ssc_status route=" + error);
+            }
+            long now = System.currentTimeMillis();
+            boolean active = s[0] != 0;
+            // 依据编码帧增量判断是否真正处于实时编码中，区分“编码器待机”与“实时出包”。
+            if (!active || s[8] < lastFrames) {
+                lastFrames = s[8];
+                lastFrameAdvanceMs = 0;
+            } else if (s[8] > lastFrames) {
+                lastFrames = s[8];
+                lastFrameAdvanceMs = now;
+            }
+            boolean streaming = active && s[2] > 0 && lastFrameAdvanceMs > 0
+                    && (now - lastFrameAdvanceMs) <= STREAM_IDLE_MS;
+            int type = config != null ? config.getCodecType() : active ? CODEC.index : -1;
+            String codecName = "";
+            if (type == CODEC.index) {
+                codecName = CODEC.name;
+            } else if (config != null) {
+                BluetoothCodecType extType = config.getExtendedCodecType();
+                codecName = extType != null ? extType.getCodecName() : "";
+            }
+            String addr = device == null ? "" : device.getAddress();
+            int deviceUhqPref = !addr.isEmpty()
+                    ? (prefs.getBoolean(BudsSettingsBridge.uhqKey(addr), false) ? 1 : 0)
+                    : (s[7] != 0 ? 1 : 0);
+            return new JSONObject().put("ts_ms", now)
+                    .put("active", s[0]).put("streaming", streaming ? 1 : 0)
+                    .put("codec_type", type)
+                    .put("codec_name", codecName)
+                    .put("sample_rate", active && type == CODEC.index ? s[1] : sampleRate(config))
+                    .put("bits_per_sample", type == CODEC.index ? 24 : bitDepth(config))
+                    .put("bitrate_bps", streaming ? s[2] : 0)
+                    .put("last_bitrate_bps", s[2]).put("mtu", s[3]).put("is_edr", s[4])
+                    .put("supports_3mbps", s[5]).put("quality_mode", s[6])
+                    .put("uhq_preferred", deviceUhqPref)
+                    .put("encoded_frames", s[8]).put("enqueued_packets", s[9])
+                    .put("spatial_enabled", Boolean.TRUE.equals(budsSpatial) ? 1 : 0)
+                    .put("dolby_running", s[10]).put("device_name", name)
+                    .put("device_address", addr)
+                    .put("last_control_action", lastControlAction)
+                    .put("last_control_req_id", lastControlReqId)
+                    .put("last_control_result", lastControlResult)
+                    .put("last_control_ts", lastControlTs);
+        }
+
+        // BluetoothCodecConfig 返回单选位掩码，JSON 对外使用 Hz 和 bit。
+        private static int sampleRate(BluetoothCodecConfig config) {
+            if (config == null) return 0;
+            switch (config.getSampleRate()) {
+                case BluetoothCodecConfig.SAMPLE_RATE_44100: return 44100;
+                case BluetoothCodecConfig.SAMPLE_RATE_48000: return 48000;
+                case BluetoothCodecConfig.SAMPLE_RATE_88200: return 88200;
+                case BluetoothCodecConfig.SAMPLE_RATE_96000: return 96000;
+                case BluetoothCodecConfig.SAMPLE_RATE_176400: return 176400;
+                case BluetoothCodecConfig.SAMPLE_RATE_192000: return 192000;
+                default: return 0;
+            }
+        }
+
+        private static int bitDepth(BluetoothCodecConfig config) {
+            if (config == null) return 0;
+            switch (config.getBitsPerSample()) {
+                case BluetoothCodecConfig.BITS_PER_SAMPLE_16: return 16;
+                case BluetoothCodecConfig.BITS_PER_SAMPLE_24: return 24;
+                case BluetoothCodecConfig.BITS_PER_SAMPLE_32: return 32;
+                default: return 0;
+            }
+        }
     }
 }

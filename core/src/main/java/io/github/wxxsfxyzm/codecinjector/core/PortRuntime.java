@@ -121,6 +121,22 @@ public final class PortRuntime {
         });
     }
 
+    // 控制结果统一回调：同步 WebUI 的 SELECT_CODEC / SPATIAL_ON / SPATIAL_OFF 执行状态与 req_id。
+    public interface ControlListener {
+        void onControlResult(String action, String reqId, String result);
+    }
+
+    private static java.util.function.Consumer<Boolean> spatialListener;
+    private static ControlListener controlListener;
+
+    public static void setSpatialListener(java.util.function.Consumer<Boolean> listener) {
+        spatialListener = listener;
+    }
+
+    public static void setControlListener(ControlListener listener) {
+        controlListener = listener;
+    }
+
     private static void registerDebugControls(BluetoothHost host) {
         IntentFilter filter = new IntentFilter();
         filter.addAction(SELECT_CODEC);
@@ -130,14 +146,31 @@ public final class PortRuntime {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !BLUETOOTH.equals(intent.getPackage())) return;
                 String action = intent.getAction();
+                String reqId = intent.getStringExtra("req_id");
                 if (SPATIAL_ON.equals(action) || SPATIAL_OFF.equals(action)) {
-                    NativeBridge.setSpatial(SPATIAL_ON.equals(action));
+                    boolean enabled = SPATIAL_ON.equals(action);
+                    NativeBridge.setSpatial(enabled);
+                    if (spatialListener != null) spatialListener.accept(enabled);
+                    String res = enabled ? "spatial_on" : "spatial_off";
+                    try {
+                        // 让 HyperOS 当前蓝牙路由跟随 360 开关。
+                        android.bluetooth.BluetoothDevice device = host.activeDevice();
+                        if (device != null) SystemEffectLink.send(ctx, enabled, device.getAddress());
+                    } catch (Throwable error) {
+                        // 系统音效不可用时，保留已应用的本地开关。
+                        Log.w(TAG, "stage=debug_spatial effect_link", error);
+                    }
+                    if (controlListener != null) controlListener.onControlResult(action, reqId, res);
                     return;
                 }
                 try {
-                    host.selectCodec(intent.getIntExtra("index", -1));
+                    int idx = intent.getIntExtra("index", -1);
+                    host.selectCodec(idx);
+                    if (controlListener != null) controlListener.onControlResult(action, reqId, "codec=" + idx);
                 } catch (Exception error) {
-                    Log.e(TAG, "stage=codec_select error=" + error.getClass().getSimpleName());
+                    String msg = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+                    Log.e(TAG, "stage=codec_select error=" + msg);
+                    if (controlListener != null) controlListener.onControlResult(action, reqId, "error:" + msg);
                 }
             }
         }, filter, Manifest.permission.DUMP, host.handler, Context.RECEIVER_EXPORTED);

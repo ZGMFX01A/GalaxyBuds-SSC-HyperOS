@@ -82,6 +82,8 @@ const EncoderInterface interface{
 
 }  // namespace
 
+uint32_t get_quality_mode() { return __atomic_load_n(&quality_mode, __ATOMIC_RELAXED); }
+
 void set_quality_mode(uint32_t mode) {
     __atomic_store_n(&quality_mode, mode <= BitrateLadder::kFixedLow ? mode
                                                                    : BitrateLadder::kAdaptive,

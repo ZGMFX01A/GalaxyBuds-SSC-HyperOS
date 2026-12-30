@@ -23,5 +23,12 @@ struct Dependencies {
 const EncoderInterface* bind(const Dependencies& dependencies);
 // Bitrate mode from developer options: 0 adaptive, 1/2/3 fixed high/medium/low (see BitrateLadder).
 void set_quality_mode(uint32_t mode);
+uint32_t get_quality_mode();
+
+// 编码线程写入，JNI 只读取快照，不接触编码器或 Dolby 实例。
+struct EncoderStats {
+    int64_t active, rate, bitrate, mtu, edr, three_mbps, frames, packets, dolby;
+};
+EncoderStats encoder_stats();
 
 }  // namespace ssc

@@ -14,10 +14,17 @@
 // Every target is resolved by symbol; a missing one leaves that part of the HAL unchanged.
 #include <android/log.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <link.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <string.h>
 
 #include <memory>
@@ -49,8 +56,12 @@ constexpr char kGetConfiguration[] =
         "_ZN4aidl7android8hardware5audio4core8internal16getConfigurationENS3_6Module4TypeE";
 constexpr char kSourcePort[] = "a2dp output";
 constexpr char kSpatialPort[] = "a2dp spatial output";
+// WebUI 暂停保护标记：放在 audiohalservice.qti 自有可访问目录（vendor_audio_data_file），确保 HAL 可读。
+constexpr char kPausedFlag[] = "/data/vendor/audio/codecinjector_spatializer.paused";
 
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, kTag, __VA_ARGS__)
+
+#include "arm64_hooks.h"
 
 // aidl::android::hardware::audio::core::AudioRoute (V3): fields in declaration order.
 struct AudioRoute {
@@ -263,6 +274,8 @@ bool (*g_port_start)(void*) = nullptr;
 bool (*g_port_suspend)(void*) = nullptr;
 void (*g_port_stop)(void*) = nullptr;
 bool (*g_load_config)(void*, void*) = nullptr;  // BluetoothAudioPortAidlOut::loadAudioConfig
+// 仅当 writeData/start/suspend/stop 四个混音 Hook 全部就绪后才启用端口登记与混音，避免悬空端口指针。
+std::atomic<bool> g_mix_active{false};
 
 int64_t NowNs() {
     timespec ts;
@@ -333,6 +346,7 @@ size_t RingPop(uint8_t* out, size_t bytes) {  // under g_mix_lock
 }
 
 size_t WriteDataHook(const void* port, const void* buffer, size_t bytes) {
+    if (!g_mix_active.load(std::memory_order_acquire)) return g_write_data(port, buffer, bytes);
     const int64_t now = NowNs();
     pthread_mutex_lock(&g_mix_lock);
     PortSlot* self = Slot(port, true);
@@ -399,6 +413,7 @@ size_t WriteDataHook(const void* port, const void* buffer, size_t bytes) {
 }
 
 bool PortStartHook(void* port) {
+    if (!g_mix_active.load(std::memory_order_acquire)) return g_port_start(port);
     if (PortState(port) == kStarted) return true;  // already running
     pthread_mutex_lock(&g_mix_lock);
     Slot(port, true);
@@ -425,6 +440,7 @@ bool PortStartHook(void* port) {
 }
 
 bool PortSuspendHook(void* port) {
+    if (!g_mix_active.load(std::memory_order_acquire)) return g_port_suspend(port);
     pthread_mutex_lock(&g_mix_lock);
     const bool other = OtherActive(port, NowNs());
     pthread_mutex_unlock(&g_mix_lock);
@@ -437,6 +453,10 @@ bool PortSuspendHook(void* port) {
 }
 
 void PortStopHook(void* port) {
+    if (!g_mix_active.load(std::memory_order_acquire)) {
+        g_port_stop(port);
+        return;
+    }
     pthread_mutex_lock(&g_mix_lock);
     const bool other = OtherActive(port, NowNs());
     if (PortSlot* slot = Slot(port, false)) slot->port = nullptr;
@@ -465,10 +485,11 @@ ScopedStatus (*g_mi_set_specific)(void*, const Parameter::Specific&) = nullptr;
 ScopedStatus (*g_mi_close)(void*) = nullptr;
 ScopedStatus (*g_dolby_set_specific)(void*, const Parameter::Specific&) = nullptr;
 unsigned g_forwarded = 0;
-// The source's latest head tracking mode and connection mode: replayed to instances created
-// later, and used in place of the DISABLED mode audioserver sets (it has no head tracker sensor).
-Parameter::Specific* g_mode = nullptr;
-Parameter::Specific* g_connection = nullptr;
+// 仅当 setParameterSpecific 与 close 成对挂接成功时启用实例跟踪，杜绝悬空实例指针。
+std::atomic<bool> g_mi_tracking_enabled{false};
+// 使用不可变 shared_ptr 缓存最新头追模式，避免解锁后跨线程释放导致 UAF。
+std::shared_ptr<const Parameter::Specific> g_mode;
+std::shared_ptr<const Parameter::Specific> g_connection;
 
 Spatializer::Tag SpatializerTag(const Parameter::Specific& specific) {
     return specific.get<Parameter::Specific::spatializer>().getTag();
@@ -494,18 +515,21 @@ void RememberInstance(void* instance) {
         g_mi_instances[free_slot] = instance;
         LOGW("event=spatializer_instance add=%p", instance);
     }
-    Parameter::Specific* mode = added ? g_mode : nullptr;
-    Parameter::Specific* connection = added ? g_connection : nullptr;
+    std::shared_ptr<const Parameter::Specific> mode = added ? g_mode : nullptr;
+    std::shared_ptr<const Parameter::Specific> connection = added ? g_connection : nullptr;
     pthread_mutex_unlock(&g_instances_lock);
     if (mode) ScopedStatus ignored = g_mi_set_specific(instance, *mode);
     if (connection) ScopedStatus ignored = g_mi_set_specific(instance, *connection);
 }
 
 ScopedStatus MiSetSpecificHook(void* self, const Parameter::Specific& specific) {
+    if (!g_mi_tracking_enabled.load(std::memory_order_acquire)) {
+        return g_mi_set_specific(self, specific);
+    }
     RememberInstance(self);
     if (IsHeadTracking(specific) && SpatializerTag(specific) == Spatializer::headTrackingMode) {
         pthread_mutex_lock(&g_instances_lock);
-        Parameter::Specific* mode = g_mode;
+        std::shared_ptr<const Parameter::Specific> mode = g_mode;
         pthread_mutex_unlock(&g_instances_lock);
         if (mode) return g_mi_set_specific(self, *mode);  // keep head tracking on
     }
@@ -525,14 +549,14 @@ ScopedStatus MiCloseHook(void* self) {
 }
 
 ScopedStatus DolbySetSpecificHook(void* self, const Parameter::Specific& specific) {
-    if (IsHeadTracking(specific) && g_mi_set_specific) {
+    if (IsHeadTracking(specific) && g_mi_set_specific &&
+            g_mi_tracking_enabled.load(std::memory_order_acquire)) {
         // Under the lock, so an instance cannot be closed while a parameter is being forwarded.
         pthread_mutex_lock(&g_instances_lock);
         const auto kind = SpatializerTag(specific);
         if (kind == Spatializer::headTrackingMode || kind == Spatializer::headTrackingConnectionMode) {
-            Parameter::Specific*& slot = kind == Spatializer::headTrackingMode ? g_mode : g_connection;
-            delete slot;
-            slot = new Parameter::Specific(specific);
+            auto& slot = kind == Spatializer::headTrackingMode ? g_mode : g_connection;
+            slot = std::make_shared<const Parameter::Specific>(specific);
         }
         int targets = 0;
         for (void* instance : g_mi_instances) {
@@ -540,39 +564,83 @@ ScopedStatus DolbySetSpecificHook(void* self, const Parameter::Specific& specifi
             ScopedStatus ignored = g_mi_set_specific(instance, specific);
             targets++;
         }
+        unsigned forwarded_snapshot = g_forwarded;
+        bool should_log = false;
+        if (targets > 0) {
+            if (kind != Spatializer::headTrackingSensorData) {
+                should_log = true;
+            } else {
+                forwarded_snapshot = ++g_forwarded;
+                should_log = (forwarded_snapshot == 1 || (forwarded_snapshot % 500) == 0);
+            }
+        }
         pthread_mutex_unlock(&g_instances_lock);
-        const auto tag = specific.get<Parameter::Specific::spatializer>().getTag();
-        if (tag != Spatializer::headTrackingSensorData || (g_forwarded++ % 500) == 0)
-            LOGW("event=head_tracking_forwarded tag=%d targets=%d count=%u", static_cast<int>(tag),
-                 targets, g_forwarded);
+        if (should_log)
+            LOGW("event=head_tracking_forwarded tag=%d targets=%d count=%u", static_cast<int>(kind),
+                 targets, forwarded_snapshot);
     }
     return g_dolby_set_specific(self, specific);
 }
+
+// 幂等保护：同一效果库被重复 dlopen 时不覆盖已成功的虚表替换与头追状态。
+std::atomic<bool> g_mi_hooked{false};
+std::atomic<bool> g_dolby_hooked{false};
 
 void HookEffectLibrary(const char* path) {
     ZnSymbolResolver* lib = g_api.newSymbolResolver(path, nullptr);
     if (!lib) return;
     if (strstr(path, "libspatializer_aosp_aidl_sve.so")) {
+        if (g_mi_hooked.load(std::memory_order_acquire)) {
+            g_api.freeSymbolResolver(lib);
+            return;
+        }
         void* set = g_api.symbolLookup(lib,
                 "_ZN4aidl7android8hardware5audio6effect13miSpatializer20setParameterSpecificERKNS3_9Parameter8SpecificE",
                 false, nullptr);
         void* close = g_api.symbolLookup(lib, "_ZN4aidl7android8hardware5audio6effect10EffectImpl5closeEv",
                                          false, nullptr);
         if (set && close) {
-            const int a = g_api.inlineHook(set, reinterpret_cast<void*>(MiSetSpecificHook),
-                                           reinterpret_cast<void**>(&g_mi_set_specific));
-            const int b = g_api.inlineHook(close, reinterpret_cast<void*>(MiCloseHook),
-                                           reinterpret_cast<void**>(&g_mi_close));
-            LOGW("event=mispatializer_hooked set=%d close=%d", a, b);
+            // 先挂接 close 再挂接 setParameterSpecific；两者必须成对成功，否则对称回滚。
+            const size_t close_slots = HookVtable(path, close, reinterpret_cast<void*>(MiCloseHook),
+                                                  reinterpret_cast<void**>(&g_mi_close));
+            size_t set_slots = 0;
+            size_t rolled_back = 0;
+            if (close_slots > 0) {
+                set_slots = HookVtable(path, set, reinterpret_cast<void*>(MiSetSpecificHook),
+                                       reinterpret_cast<void**>(&g_mi_set_specific));
+                if (set_slots == 0) {
+                    rolled_back = UnhookVtable(path, close, reinterpret_cast<void*>(MiCloseHook));
+                }
+            }
+            const bool pair_ok = close_slots > 0 && set_slots > 0;
+            if (pair_ok) {
+                g_mi_tracking_enabled.store(true, std::memory_order_release);
+                g_mi_hooked.store(true, std::memory_order_release);
+            }
+            LOGW("event=mispatializer_hooked method=vtable set_slots=%zu close_slots=%zu rollback=%zu active=%d",
+                 set_slots, close_slots, rolled_back, pair_ok);
         }
     } else if (strstr(path, "libswspatializeraidl.so")) {
+        if (g_dolby_hooked.load(std::memory_order_acquire)) {
+            g_api.freeSymbolResolver(lib);
+            return;
+        }
         void* set = g_api.symbolLookup(lib,
                 "_ZN4aidl7android8hardware5audio6effect21SpatializerEffectImpl20setParameterSpecificERKNS3_9Parameter8SpecificE",
                 false, nullptr);
         if (set) {
-            const int a = g_api.inlineHook(set, reinterpret_cast<void*>(DolbySetSpecificHook),
-                                           reinterpret_cast<void**>(&g_dolby_set_specific));
-            LOGW("event=dolby_spatializer_hooked set=%d", a);
+            // 优先使用虚表替换，避免破坏入口；未命中虚表时该库非 BTI 可安全回退 inlineHook。
+            const size_t slots = HookVtable(path, set, reinterpret_cast<void*>(DolbySetSpecificHook),
+                                            reinterpret_cast<void**>(&g_dolby_set_specific));
+            if (slots > 0) {
+                g_dolby_hooked.store(true, std::memory_order_release);
+                LOGW("event=dolby_spatializer_hooked method=vtable slots=%zu", slots);
+            } else {
+                const int a = g_api.inlineHook(set, reinterpret_cast<void*>(DolbySetSpecificHook),
+                                               reinterpret_cast<void**>(&g_dolby_set_specific));
+                if (a == ZN_SUCCESS) g_dolby_hooked.store(true, std::memory_order_release);
+                LOGW("event=dolby_spatializer_hooked method=inline set=%d", a);
+            }
         }
     }
     g_api.freeSymbolResolver(lib);
@@ -602,7 +670,7 @@ void* Lookup(const char* path, const char* symbol) {
     return address;
 }
 
-void HookModuleLibrary(const char* path) {
+void HookModuleLibrary(const char* path, bool allow_unaligned) {
     if (g_module_hooked) return;
     void* base = BaseOf(path);
     if (!base) {
@@ -618,9 +686,9 @@ void HookModuleLibrary(const char* path) {
     // Proxy per stream (see FetchAndCheckProxyHook). Without any of these, leave the module as is.
     ZnSymbolResolver* lib = g_api.newSymbolResolver(path, nullptr);
     if (!lib) return;
-    void* fetch = g_api.symbolLookup(lib,
-            "_ZN4aidl7android8hardware5audio4core15ModuleBluetooth18fetchAndCheckProxyERKNS3_13StreamContextERNS4_11CachedProxyE",
-            false, nullptr);
+    constexpr char kFetchSym[] =
+            "_ZN4aidl7android8hardware5audio4core15ModuleBluetooth18fetchAndCheckProxyERKNS3_13StreamContextERNS4_11CachedProxyE";
+    void* fetch = g_api.symbolLookup(lib, kFetchSym, false, nullptr);
     g_find_or_create = reinterpret_cast<decltype(g_find_or_create)>(g_api.symbolLookup(lib,
             "_ZN4aidl7android8hardware5audio4core15ModuleBluetooth17findOrCreateProxyERKNS0_5media5audio6common9AudioPortERNS4_11CachedProxyE",
             false, nullptr));
@@ -644,10 +712,20 @@ void HookModuleLibrary(const char* path) {
              g_get_audio_port, g_status_delete);
         return;
     }
-    const int inline_result = g_api.inlineHook(fetch, reinterpret_cast<void*>(FetchAndCheckProxyHook),
-                                               reinterpret_cast<void**>(&g_fetch_and_check));
-    LOGW("event=proxy_hook result=%d", inline_result);
-    if (inline_result != ZN_SUCCESS || !g_port_set_state) return;
+    // 优先 PLT Hook（实机该符号存在 .rela.plt），未命中则走 BTI-safe inlineHook。
+    bool proxy_ok = false;
+    const int plt_result = g_api.pltHook(base, kFetchSym,
+                                         reinterpret_cast<void*>(FetchAndCheckProxyHook),
+                                         reinterpret_cast<void**>(&g_fetch_and_check));
+    if (plt_result == ZN_SUCCESS && g_fetch_and_check) {
+        proxy_ok = true;
+        LOGW("event=proxy_hook method=plt result=%d", plt_result);
+    } else {
+        proxy_ok = InstallInline("fetchAndCheckProxy", fetch, FetchAndCheckProxyHook,
+                                 &g_fetch_and_check, allow_unaligned);
+        LOGW("event=proxy_hook method=bti_inline ok=%d plt_fallback=%d", proxy_ok, plt_result);
+    }
+    if (!proxy_ok || !g_port_set_state) return;
     // Two outputs, one Bluetooth stream (see WriteDataHook).
     ZnSymbolResolver* bt = g_api.newSymbolResolver(path, nullptr);
     if (!bt) return;
@@ -663,18 +741,22 @@ void HookModuleLibrary(const char* path) {
         LOGW("event=mix_hooks_skipped");
         return;
     }
-    const int w = g_api.inlineHook(write, reinterpret_cast<void*>(WriteDataHook), reinterpret_cast<void**>(&g_write_data));
-    const int a = g_api.inlineHook(start, reinterpret_cast<void*>(PortStartHook), reinterpret_cast<void**>(&g_port_start));
-    const int b = g_api.inlineHook(suspend, reinterpret_cast<void*>(PortSuspendHook), reinterpret_cast<void**>(&g_port_suspend));
-    const int c = g_api.inlineHook(stop, reinterpret_cast<void*>(PortStopHook), reinterpret_cast<void**>(&g_port_stop));
-    LOGW("event=mix_hooks write=%d start=%d suspend=%d stop=%d config=%d", w, a, b, c, g_load_config != nullptr);
+    // 四个混音 Hook 必须全部成功才启用端口登记与混音，否则保持完全透传。
+    const bool w = InstallInline("writeData", write, WriteDataHook, &g_write_data, allow_unaligned);
+    const bool a = InstallInline("start", start, PortStartHook, &g_port_start, allow_unaligned);
+    const bool b = InstallInline("suspend", suspend, PortSuspendHook, &g_port_suspend, allow_unaligned);
+    const bool c = InstallInline("stop", stop, PortStopHook, &g_port_stop, allow_unaligned);
+    const bool all_ok = w && a && b && c;
+    g_mix_active.store(all_ok, std::memory_order_release);
+    LOGW("event=mix_hooks method=bti_inline write=%d start=%d suspend=%d stop=%d active=%d config=%d",
+         w, a, b, c, all_ok, g_load_config != nullptr);
 }
 
 __attribute__((noinline)) void* DlopenHook(const char* path, int flags) {
     const void* caller = __builtin_return_address(0);
     void* handle = g_loader_dlopen(path, flags, caller);
     if (handle && path) {
-        if (strstr(path, kModuleLibrary)) HookModuleLibrary(path);
+        if (strstr(path, kModuleLibrary)) HookModuleLibrary(path, true);
         if (strstr(path, "libspatializer_aosp_aidl_sve.so") || strstr(path, "libswspatializeraidl.so"))
             HookEffectLibrary(path);
         if (strstr(path, "libaudioeffecthal.qti.so") && !g_effect_dlopen) {
@@ -691,12 +773,19 @@ __attribute__((noinline)) void* DlopenHook(const char* path, int flags) {
 
 void OnModuleLoaded(void* self, const ZygiskNextAPI* api) {
     if (!api || !api->pltHook || !api->newSymbolResolver) return;
+    // 明确区分文件存在、ENOENT（未暂停）与其他访问错误（如 EACCES）。
+    if (access(kPausedFlag, F_OK) == 0) {
+        LOGW("event=paused_skip flag=%s", kPausedFlag);
+        return;
+    } else if (errno != ENOENT) {
+        LOGW("event=paused_check_error flag=%s errno=%d", kPausedFlag, errno);
+    }
     memcpy(&g_api, api, sizeof(g_api));
     g_self = self;
-    // Already loaded (module injected late): hook it now; registration may already be done.
+    // Already loaded (module injected late): 晚注入路径禁止非 8 字节对齐双写，防止并发窗口。
     if (void* loaded = dlopen(kModuleLibrary, RTLD_NOW | RTLD_NOLOAD)) {
         LOGW("event=module_already_loaded");
-        HookModuleLibrary(kModuleLibrary);
+        HookModuleLibrary(kModuleLibrary, false);
         dlclose(loaded);
     }
     if (ZnSymbolResolver* linker = g_api.newSymbolResolver(kLinker, nullptr)) {

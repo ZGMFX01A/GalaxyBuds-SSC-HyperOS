@@ -2,6 +2,9 @@ package io.github.wxxsfxyzm.codecinjector.ssc;
 
 /** The SSC codec plugin's native controls (in the module's native library). */
 final class SscNative {
+    // active, Hz, bps, MTU, EDR, 3Mbps, 档位, UHQ 偏好, 帧数, 包数, Dolby。
+    static native long[] nativeGetStats();
+
     private SscNative() {
     }
 

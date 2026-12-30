@@ -2,7 +2,6 @@ package io.github.wxxsfxyzm.codecinjector;
 
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
-import io.github.wxxsfxyzm.codecinjector.aeld.AeldFeature;
 import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
 import io.github.wxxsfxyzm.codecinjector.ssc.SscFeature;
 import java.util.List;
@@ -10,7 +9,7 @@ import java.util.List;
 /** LSPosed entry: the core with the codec modules this build includes. */
 public final class CodecInjectorModule extends XposedModule {
     private final PortRuntime runtime =
-            new PortRuntime(this, "codecinjector", List.of(new SscFeature(), new AeldFeature()));
+            new PortRuntime(this, "codecinjector", List.of(new SscFeature()));
 
     @Override public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
         runtime.onModuleLoaded(param);

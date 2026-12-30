@@ -4,6 +4,7 @@
 #include "ssc_codec.h"
 
 #include <string.h>
+#include <atomic>
 
 #include "port_api.h"
 #include "ssc_codec_state.h"
@@ -15,6 +16,14 @@
 namespace ssc {
 namespace {
 using port::info;
+
+// 每次 init 开始新会话，cleanup 保留上次链路信息和累计计数。
+struct Session {
+    std::atomic<int64_t> active{}, rate{}, bitrate{}, mtu{}, edr{}, three_mbps{};
+    std::atomic<int64_t> frames{}, packets{}, dolby{};
+} session;
+// 与 Frame::encode 接受的最大帧长一致。
+constexpr int32_t kMaxFrameBytes = 4096;
 
 unsigned int read_logs;
 unsigned int encode_logs;
@@ -51,17 +60,30 @@ int32_t observe_encode(void* encoder, const void* pcm, int32_t samples, uint8_t*
         info("ssc_bitrate", bitrate, samples);
     }
     int32_t result = real_encode(encoder, pcm, samples, output, bitrate);
+    if (result > 0 && result <= kMaxFrameBytes) {
+        session.bitrate.store(bitrate, std::memory_order_relaxed);
+        session.frames.fetch_add(1, std::memory_order_relaxed);
+    }
+    session.dolby.store(port::spatial().running(), std::memory_order_relaxed);
     if (first(&encode_logs, 3U)) info("ssc_encode", result, samples);
     return result;
 }
 
 bool observe_enqueue(port::BtHdr* packet, size_t frames, uint32_t pcm_bytes) {
     bool result = system_enqueue(packet, frames, pcm_bytes);
+    if (result) session.packets.fetch_add(1, std::memory_order_relaxed);
     if (first(&enqueue_logs, 3U)) info("ssc_enqueue", result, static_cast<int>(frames));
     return result;
 }
 
 void observe_encoder_init(const PeerParams* peer, void* codec, Read read, Enqueue enqueue) {
+    session.active = 0;
+    session.frames = 0;
+    session.packets = 0;
+    session.bitrate = 0;
+    session.mtu = peer->mtu;
+    session.edr = peer->is_edr;
+    session.three_mbps = peer->supports_3mbps;
     system_read = read;
     system_enqueue = enqueue;
     read_logs = encode_logs = enqueue_logs = spatial_logs = 0;
@@ -76,12 +98,29 @@ void observe_encoder_init(const PeerParams* peer, void* codec, Read read, Enqueu
     info("ssc_link", peer->is_edr, peer->supports_3mbps);
     port::note_encoder_rate(rate);
     underlying_encoder->init(peer, codec, observe_pcm_read, observe_enqueue);
+    session.rate = rate;
+    session.dolby = port::spatial().running();
+    session.active = underlying_encoder->effective_frame_size() != 0;
 }
 
 void observe_encoder_cleanup() {
+    session.active = 0;
+    session.bitrate = 0;
+    session.dolby = 0;
     port::spatial().stop();
     underlying_encoder->cleanup();
     info("ssc_encoder_cleanup", 0, 0);
+}
+
+void observe_encoder_reset() {
+    // 暂停/重置流时清零实时码率，避免 WebUI 在静音待机期残留旧码率。
+    session.bitrate.store(0, std::memory_order_relaxed);
+    underlying_encoder->feeding_reset();
+}
+
+void observe_encoder_flush() {
+    session.bitrate.store(0, std::memory_order_relaxed);
+    underlying_encoder->feeding_flush();
 }
 
 bool bind_encoder(const port::StackApi& stack) {
@@ -94,6 +133,8 @@ bool bind_encoder(const port::StackApi& stack) {
     observed_encoder = *underlying_encoder;
     observed_encoder.init = observe_encoder_init;
     observed_encoder.cleanup = observe_encoder_cleanup;
+    observed_encoder.feeding_reset = observe_encoder_reset;
+    observed_encoder.feeding_flush = observe_encoder_flush;
     return true;
 }
 
@@ -137,6 +178,11 @@ const port::CodecPlugin kPlugin{
     packet_timestamp,
 };
 }  // namespace
+
+EncoderStats encoder_stats() {
+    return {session.active, session.rate, session.bitrate, session.mtu, session.edr,
+            session.three_mbps, session.frames, session.packets, session.dolby};
+}
 
 const port::CodecPlugin* plugin() { return &kPlugin; }
 

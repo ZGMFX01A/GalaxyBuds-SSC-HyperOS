@@ -67,6 +67,8 @@ uint8_t select_ssc_codec(void* object, const uint8_t* peer,
     return 0;
 }
 
+bool get_uhq_preferred() { return __atomic_load_n(&uhq_preferred, __ATOMIC_RELAXED); }
+
 void set_uhq_preferred(bool preferred) {
     __atomic_store_n(&uhq_preferred, preferred, __ATOMIC_RELAXED);
 }

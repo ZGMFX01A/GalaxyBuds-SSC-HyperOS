@@ -1,0 +1,2 @@
+allow hal_audio_default hal_audio_default process execmem
+allow bluetooth bluetooth process execmem
